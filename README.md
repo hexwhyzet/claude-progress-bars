@@ -4,8 +4,8 @@
 
 **Live progress bars for Claude Code — from any process, in every session.**
 
-A build, a training run, a download, a `for` loop in bash: if it can write a file or print a percentage,<br>
-it shows up as a bar above your prompt. Claude knows about it too, and wraps its own long commands.
+Install it and you're done: Claude shows a live bar above your prompt for every long job it runs.<br>
+Builds, test suites, training runs, downloads — anything that prints a percentage or a count.
 
 ![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?style=flat-square)
 ![zero dependencies](https://img.shields.io/badge/dependencies-zero-4EBA65?style=flat-square)
@@ -26,9 +26,9 @@ Long jobs are the worst part of working with an agent: Claude starts a build in 
 
 |  |  |
 |---|---|
-| 🔌 **Works with everything** | `progress run -- <cmd>` reads `42%` and `17/250` straight from the output of tqdm, pip, curl, rsync, wget, CMake, Ninja, pytest… |
+| 🤖 **Nothing to do** | A short note in Claude's system prompt tells it about the tool, so its long commands get a bar without you asking. |
+| 🔌 **Works with everything** | Progress is read straight from the output: `42%`, `17/250`, `3 of 60` — tqdm, curl, rsync, wget, CMake, Ninja, pytest… |
 | 🌍 **Every session at once** | Jobs live in one shared folder, so a script in any terminal shows up in every Claude Code window. |
-| 🤖 **Claude uses it itself** | The plugin tells Claude about the tool, so its own long commands get a bar without you asking. |
 | 🎛 **Stays out of the way** | Collapse it to one line, dismiss one job, or hide it all with `/progress`. |
 
 ## 🚀 Install
@@ -45,7 +45,7 @@ or from a shell:
 claude plugin install progress-bars --marketplace hexwhyzet/claude-progress-bars
 ```
 
-That's it — new sessions pick it up. To use the `progress` command in your own terminals, link it onto your `PATH` (`claude plugin list` shows the plugin's folder):
+That's it — new sessions pick it up. To also use the `progress` command in your own terminals, link it onto your `PATH` (`claude plugin list` shows the plugin's folder):
 
 ```sh
 ln -s "<plugin folder>/bin/progress" ~/.local/bin/progress
@@ -54,6 +54,10 @@ ln -s "<plugin folder>/bin/progress" ~/.local/bin/progress
 The plugin folder includes its version, so re-create the link after `claude plugin update`.
 
 ## ⚡ Quick start
+
+Nothing to set up. Ask Claude to run something long — *"train the model"*, *"run the full test suite"* — and it wraps the command itself; the bar appears above your prompt and turns ✔ or ✘ when the job ends.
+
+### For your own scripts
 
 ```sh
 # Wrap any command — its output is mirrored, percentages drive the bar
@@ -83,7 +87,7 @@ progress done deploy
 
 | Control | Effect |
 |---|---|
-| `▾` / `▸` | Collapse the block into one summary line, or expand it. |
+| `▾` / `▸` | Collapse the block into one line showing the job furthest behind, or expand it. |
 | `✕` on a row | Dismiss that job for this session. |
 | `✕ hide` | Hide the whole block. |
 | `/progress` | Toggle the block. Also `/progress show`, `hide`, `collapse`. |
