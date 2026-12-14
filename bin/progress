@@ -1,0 +1,288 @@
+#!/usr/bin/python3
+"""progress — universal progress reporting, shown by every Claude Code session.
+
+State: one JSON file per job in ~/.claude/progress/<id>.json
+  {"id", "label", "done", "total", "pct", "msg", "state": run|done|fail, "pid", "updated"}
+Any language can write that file directly; this CLI is the convenient way.
+
+  progress set ID 42            # 42%
+  progress set ID 17/250 -l "Upload" -m "file.bin"
+  progress done ID | progress fail ID [-m why]
+  progress run [-l LABEL] -- CMD ...   # runs CMD, parses NN% / N/M from its output
+  CMD 2>&1 | progress pipe ID          # same parser on stdin
+  progress ls [--line] [--watch]       # render bars
+  progress clear [ID]
+"""
+import json, os, re, subprocess, sys, time
+
+DIR = os.path.expanduser("~/.claude/progress")
+STALE = 600        # running job not updated for 10 min -> hidden
+LINGER = 8         # finished jobs stay visible this many seconds
+WIDTH = 20
+os.makedirs(DIR, exist_ok=True)
+
+
+def path(jid):
+    return os.path.join(DIR, re.sub(r"[^\w.-]", "_", jid) + ".json")
+
+
+def load(jid):
+    try:
+        with open(path(jid)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"id": jid}
+
+
+def save(job):
+    job["updated"] = time.time()
+    tmp = path(job["id"]) + ".%d.tmp" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(job, f)
+    os.replace(tmp, path(job["id"]))  # atomic: readers never see half a file
+    osc(job)
+
+
+def osc(job):
+    # OSC 9;4: tab/dock progress in Ghostty, iTerm2, Windows Terminal, WezTerm, Konsole…
+    if not sys.stderr.isatty():
+        return
+    st = job.get("state", "run")
+    code = {"run": 1, "fail": 2}.get(st, 0)
+    pct = int(job.get("pct") or 0)
+    sys.stderr.write("\033]9;4;%d;%d\007" % (code, pct))
+    sys.stderr.flush()
+
+
+def parse_value(s):
+    """'42' / '42%' -> (42, None, None); '17/250' -> (6.8, 17, 250)."""
+    s = s.strip().rstrip("%")
+    if "/" in s:
+        d, t = s.split("/", 1)
+        d, t = float(d), float(t)
+        return (100.0 * d / t if t else 0.0), d, t
+    return float(s), None, None
+
+
+def update(jid, pct=None, done=None, total=None, label=None, msg=None, state="run", pid=None):
+    job = load(jid)
+    job["id"] = jid
+    if pct is not None:
+        job["pct"] = max(0.0, min(100.0, pct))
+    if done is not None:
+        job["done"], job["total"] = done, total
+    if label:
+        job["label"] = label
+    if msg is not None:
+        job["msg"] = msg
+    job["state"] = state
+    if pid:  # only run/pipe know a process to watch; `set` relies on STALE
+        job["pid"] = pid
+    if state == "done":
+        job["pct"] = 100.0
+        if job.get("total"):
+            job["done"] = job["total"]
+    save(job)
+
+
+# tqdm "45%|", pip, curl -#, rsync "45%", wget "45%", "[17/250]", "17 of 250"
+PCT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?%")
+FRAC_RE = re.compile(r"(?<![\d.:/])(\d+)\s?(?:/|of)\s?(\d+)(?![\d.:/])")
+
+
+def parse_line(line):
+    m = PCT_RE.findall(line)
+    if m:
+        v = float(m[-1])
+        if v <= 100:
+            return v, None, None
+    m = FRAC_RE.findall(line)
+    if m:
+        d, t = map(int, m[-1])
+        if 0 < t and d <= t:
+            return 100.0 * d / t, d, t
+    return None
+
+
+def stream(src, jid, label, pid, echo):
+    """Read src in chunks; \\r-updated bars (tqdm, curl) count as lines."""
+    buf, last = b"", 0.0
+    fd = src.fileno()
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        if echo:
+            echo.write(chunk)
+            echo.flush()
+        buf += chunk
+        parts = re.split(rb"[\r\n]", buf)
+        buf = parts.pop()
+        for raw in reversed(parts):  # newest first, take one hit per chunk
+            line = raw.decode("utf-8", "replace")
+            hit = parse_line(line)
+            if hit:
+                now = time.time()
+                if now - last > 0.2 or hit[0] >= 100:  # throttle file writes
+                    msg = re.sub(r"\s+", " ", re.sub(r"\x1b\[[\d;]*[A-Za-z]", "", line)).strip()[:80]
+                    update(jid, hit[0], hit[1], hit[2], label, msg, pid=pid)
+                    last = now
+                break
+
+
+def cmd_run(args):
+    label = None
+    if args[:1] == ["-l"]:
+        label, args = args[1], args[2:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args:
+        sys.exit("usage: progress run [-l LABEL] -- CMD ...")
+    jid = "%s-%d" % (os.path.basename(args[0]), os.getpid())
+    label = label or " ".join(args)[:40]
+    update(jid, 0, label=label, pid=os.getpid())
+    env = dict(os.environ, PYTHONUNBUFFERED="1", TQDM_DISABLE="0")
+    try:
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    except OSError as e:
+        update(jid, label=label, msg=str(e), state="fail")
+        sys.exit(127)
+    try:
+        stream(p.stdout, jid, label, os.getpid(), sys.stdout.buffer)
+        rc = p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+        rc = 130
+    update(jid, label=label, msg=None if rc == 0 else "exit %d" % rc, state="done" if rc == 0 else "fail")
+    sys.exit(rc)
+
+
+def jobs():
+    out, now = [], time.time()
+    for name in sorted(os.listdir(DIR)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(DIR, name)) as f:
+                j = json.load(f)
+        except (OSError, ValueError):
+            continue
+        age = now - j.get("updated", 0)
+        st = j.get("state", "run")
+        if st == "run" and (age > STALE or not alive(j.get("pid"))):
+            st = j["state"] = "stale"
+        if st != "run" and age > LINGER:
+            continue
+        out.append(j)
+    return out
+
+
+def alive(pid):
+    if not pid:
+        return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, OverflowError):
+        return True
+
+
+BLOCKS = " ▏▎▍▌▋▊▉█"
+
+
+def bar(pct, width=WIDTH):
+    cells = pct / 100.0 * width
+    full = int(cells)
+    eighth = int((cells - full) * 8)
+    part = BLOCKS[eighth] if full < width and eighth else ""
+    return ("█" * full + part).ljust(width, "·")
+
+
+COLOR = {"run": "36", "done": "32", "fail": "31", "stale": "2"}
+ICON = {"run": "◐", "done": "✔", "fail": "✘", "stale": "…"}
+
+
+def fmt(j, width=WIDTH, color=True):
+    st = j.get("state", "run")
+    pct = float(j.get("pct") or 0)
+    label = j.get("label") or j.get("id")
+    frac = ""
+    if j.get("total"):
+        frac = " %g/%g" % (j["done"], j["total"])
+    icon = ICON[st]
+    if st == "run":
+        icon = "◐◓◑◒"[int(time.time() * 2) % 4]
+    s = "%s %s %s %3.0f%%%s" % (icon, label, bar(pct, width), pct, frac)
+    return "\033[%sm%s\033[0m" % (COLOR[st], s) if color else s
+
+
+def cmd_ls(args):
+    color = "--plain" not in args
+    if "--json" in args:
+        print(json.dumps(jobs()))
+        return
+    if "--line" in args:  # compact, for status lines
+        js = jobs()
+        print("  ".join(fmt(j, 10, color) for j in js[:3]) + ("  +%d" % (len(js) - 3) if len(js) > 3 else ""))
+        return
+    if "--watch" in args:
+        try:
+            while True:
+                lines = [fmt(j, 30, color) + ("\n    \033[2m%s\033[0m" % j["msg"] if j.get("msg") else "") for j in jobs()]
+                sys.stdout.write("\033[H\033[J" + ("\n".join(lines) or "\033[2mno active progress\033[0m") + "\n")
+                sys.stdout.flush()
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            return
+    for j in jobs():
+        print(fmt(j, 30, color))
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    cmd, rest = argv[0], argv[1:]
+    opts = {}
+    pos = []
+    i = 0
+    while i < len(rest) and cmd not in ("run",):
+        if rest[i] in ("-l", "-m") and i + 1 < len(rest):
+            opts[rest[i]] = rest[i + 1]
+            i += 2
+        else:
+            pos.append(rest[i])
+            i += 1
+    if cmd == "set" and len(pos) == 2:
+        pct, d, t = parse_value(pos[1])
+        update(pos[0], pct, d, t, opts.get("-l"), opts.get("-m"))
+    elif cmd in ("done", "fail") and pos:
+        update(pos[0], label=opts.get("-l"), msg=opts.get("-m"), state=cmd)
+    elif cmd == "pipe" and pos:
+        stream(sys.stdin, pos[0], opts.get("-l"), os.getppid(), None)
+        update(pos[0], label=opts.get("-l"), state="done")
+    elif cmd == "run":
+        cmd_run(rest)
+    elif cmd == "ls":
+        cmd_ls(rest)
+    elif cmd == "clear":
+        for name in os.listdir(DIR):
+            if not pos or name == os.path.basename(path(pos[0])):
+                os.remove(os.path.join(DIR, name))
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    if os.environ.get("PROGRESS_SELFTEST"):
+        assert parse_line(" 45%|████▌     | 45/100 [00:01<00:01]") == (45.0, None, None)
+        assert parse_line("[17/250] compiling") == (6.8, 17, 250)
+        assert parse_line("12:30/14:00") is None and parse_line("1.5/2") is None
+        assert parse_line("ratio 150%") is None
+        assert parse_value("17/250") == (6.8, 17.0, 250.0) and parse_value("42%")[0] == 42
+        assert bar(50, 4) == "██··" and bar(100, 4) == "████"
+        print("ok")
+    else:
+        main(sys.argv[1:])

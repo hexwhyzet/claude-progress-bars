@@ -1,0 +1,5 @@
+{
+  "name": "claude-progress-bars",
+  "owner": { "name": "hexwhyzet" },
+  "plugins": [{ "name": "progress-bars", "source": "./" }]
+}
