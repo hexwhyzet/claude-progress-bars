@@ -1,1 +1,1 @@
-{ "name": "progress-bars", "version": "0.4.0", "description": "Live progress bars above the prompt for any process that reports via ~/.claude/progress/*.json", "types": "./types/index.d.ts" }
+{ "name": "progress-bars", "version": "0.4.1", "description": "Live progress bars above the prompt for any process that reports via ~/.claude/progress/*.json", "types": "./types/index.d.ts" }

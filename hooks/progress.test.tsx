@@ -85,3 +85,32 @@ test('on Windows the folder comes from USERPROFILE, not Git Bash HOME', async ($
   expect((await ui.find({ type: 'Text', text: /Build/ }))?.text).toContain('Build')
   await ui.unmount()
 })
+
+test('the collapsed bar never drops when a job finishes and goes away', async ($, on) => {
+  const clock = mock.clock(on, { now: 0 })
+  const at = (id: string, pct: number, state = 'run', updated = 0) =>
+    JSON.stringify({ id, label: id, pct, state, updated })
+  const files: Record<string, string> = { 'a.json': at('a', 90), 'b.json': at('b', 30) }
+  world(on, files, clock.now)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(500)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await band.press({ key: 'toggle' }) // ▾ -> ▸ collapsed
+  await band.unmount()
+
+  const pct = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const found = (await ui.find({ type: 'Text', text: /^ \d+%$/ }))?.text
+    await ui.unmount()
+    return found
+  }
+
+  await clock.advance(500)
+  expect(await pct()).toBe(' 30%')
+  files['a.json'] = at('a', 100, 'done', 1)
+  await clock.advance(500)
+  expect(await pct()).toBe(' 30%')
+  delete files['a.json'] // gone after the linger
+  await clock.advance(500)
+  expect(await pct()).toBe(' 30%')
+})

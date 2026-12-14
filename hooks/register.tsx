@@ -110,7 +110,9 @@ export const register: Register = on => {
     const color = { run: 'claude', done: 'success', fail: 'error', stale: 'inactive' } as const
     const icon = { run: '●', done: '✔', fail: '✘', stale: '○' } as const
     const running = jobs.filter(j => j.state === 'run').length
-    const avg = jobs.reduce((s, j) => s + j.pct, 0) / jobs.length
+    // collapsed bar = the job furthest behind: finishing jobs never pull it back, unlike an average
+    const active = jobs.filter(j => j.state === 'run' || j.state === 'stale')
+    const slowest = active.length ? Math.min(...active.map(j => j.pct)) : 100
     const isOpen = mode === 'open'
 
     const header = (
@@ -120,8 +122,8 @@ export const register: Register = on => {
         <Text dimColor>
           {running}/{jobs.length} running
         </Text>
-        {!isOpen && <Text color="claude">  {bar(avg, 12)}</Text>}
-        {!isOpen && <Text> {Math.round(avg)}%</Text>}
+        {!isOpen && <Text color="claude">  {bar(slowest, 12)}</Text>}
+        {!isOpen && <Text> {Math.round(slowest)}%</Text>}
         <Text>  </Text>
         <Button key="hide" plain dimColor label="✕ hide" onPress={() => update($, modeAtom, () => 'hidden')} />
       </Box>
