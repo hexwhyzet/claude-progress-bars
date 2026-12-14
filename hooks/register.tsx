@@ -42,12 +42,14 @@ export const register: Register = on => {
 
       for (const f of await $.fs.list(dir)) {
         if (f.kind !== 'file' || !f.name.endsWith('.json')) continue
+        if (now - f.mtimeMs > STALE_MS) continue // old jobs pile up; don't read them every tick
         let j: Record<string, unknown>
         try {
           j = JSON.parse(await $.fs.read(`${dir}/${f.name}`))
         } catch {
           continue // half-written or removed between list and read
         }
+        if (!j || typeof j !== 'object' || Array.isArray(j)) continue // any process may write here
         const age = now - Number(j.updated ?? 0) * 1000
         let state = (j.state as Job['state']) ?? 'run'
         if (state === 'run' && age > QUIET_MS) state = 'stale'
@@ -63,7 +65,7 @@ export const register: Register = on => {
           })
         }
         const prev = seen.get(String(j.id))
-        if (prev === 'run' && (state === 'done' || state === 'fail')) {
+        if ((prev === 'run' || prev === 'stale') && (state === 'done' || state === 'fail')) {
           $.ui.toast(`${state === 'done' ? '✔' : '✘'} ${j.label ?? j.id}${state === 'fail' && j.msg ? `: ${j.msg}` : ''}`)
         }
         seen.set(String(j.id), state)
@@ -85,9 +87,9 @@ export const register: Register = on => {
     const cli = `${$.plugin.root}/bin/progress`
     const text = [
       '# Progress bars',
-      `The user sees live progress bars above the prompt for jobs reported through \`${cli}\` (also on PATH as \`progress\`).`,
-      `For a command likely to run longer than ~30 s (builds, test suites, downloads, training, batch scripts), run it as \`progress run -l "<short label>" -- <cmd>\`: output passes through unchanged and NN% / N/M in it drives the bar.`,
-      'For multi-step work you drive yourself, report with `progress set <id> <done>/<total> -l "<label>" -m "<step>"` and finish with `progress done <id>` or `progress fail <id>`.',
+      `The user sees live progress bars above the prompt for jobs reported through \`${cli}\`. Call it by that full path: it may not be on PATH.`,
+      `For a command likely to run longer than ~30 s (builds, test suites, downloads, training, batch scripts), run it as \`${cli} run -l "<short label>" -- <cmd>\`: its output (stderr merged into stdout) is mirrored, and NN% / N/M in it drives the bar.`,
+      `For multi-step work you drive yourself, report with \`${cli} set <id> <done>/<total> -l "<label>" -m "<step>"\` and finish with \`${cli} done <id>\` or \`${cli} fail <id>\`.`,
     ].join('\n')
     return { ...r, sections: [...r.sections, { id: 'progress-bars', text, scope: 'session' as const }] }
   })

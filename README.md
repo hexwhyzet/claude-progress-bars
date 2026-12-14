@@ -50,10 +50,12 @@ That's it — new sessions pick it up. To use the `progress` command in your own
 ln -s "<plugin folder>/bin/progress" ~/.local/bin/progress
 ```
 
+The plugin folder includes its version, so re-create the link after `claude plugin update`.
+
 ## ⚡ Quick start
 
 ```sh
-# Wrap any command — output passes through unchanged, percentages drive the bar
+# Wrap any command — its output is mirrored, percentages drive the bar
 progress run -l "Train" -- python train.py
 
 # Or report by hand from a script
@@ -69,7 +71,7 @@ progress done deploy
 | Command | What it does |
 |---|---|
 | `progress run [-l LABEL] -- CMD …` | Run `CMD`, mirror its output, parse `NN%` / `N/M` / `N of M` into the bar. Marks ✔ or ✘ from the exit code. |
-| `CMD 2>&1 \| progress pipe ID [-l LABEL]` | Same parser on a stream you already have. |
+| `CMD 2>&1 \| progress pipe ID [-l LABEL]` | Same parser on a stream you already have. A pipe hides the exit code, so it ends ✔ only at 100 %, otherwise ✘. |
 | `progress set ID 42` | Set a job to 42 %. |
 | `progress set ID 17/250 [-l LABEL] [-m MSG]` | Set a job by count, with an optional label and status message. |
 | `progress done ID` · `progress fail ID [-m WHY]` | Finish a job — the bar turns green or red and a toast pops up. |
@@ -136,6 +138,7 @@ for i in range(1, 101):
 
 - Requires `python3` for the CLI; the Claude Code side needs nothing else. The CLI also emits OSC 9;4, so Ghostty, iTerm2, WezTerm and Windows Terminal show progress on the tab.
 - A job killed with `kill -9` can't report its end: it dims after 30 s and is dropped after 10 min.
+- Job files older than a day are deleted automatically.
 - Progress parsing takes the **last** `NN%` or `N/M` on each line, ignoring values above 100 % and time-like `12:30/14:00`.
 
 <div align="center">
