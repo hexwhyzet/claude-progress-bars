@@ -138,6 +138,7 @@ for i in range(1, 101):
 ## 📝 Notes
 
 - Nothing to install: the CLI is POSIX `sh` + `awk`, present on macOS and Linux, and on Windows in Git Bash, which Claude Code runs commands through. Windows has not been tested on a real machine yet.
+- When `perl` is present (macOS, most Linux, Git Bash), `progress run` sees each line the moment it is printed; without it the bar trails the output by one update.
 - The CLI also emits OSC 9;4, so Ghostty, iTerm2, WezTerm and Windows Terminal show progress on the tab.
 - A job killed with `kill -9` can't report its end: it dims after 30 s and is dropped after 10 min.
 - Job files older than a day are deleted automatically.

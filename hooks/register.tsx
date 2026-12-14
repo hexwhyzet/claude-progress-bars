@@ -26,8 +26,9 @@ export const register: Register = on => {
   let lastJson = ''
 
   on('session.start', async ($, e, next) => {
-    // Windows: USERPROFILE (HOME there may be Git Bash's /c/Users/... form); elsewhere HOME
-    const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''
+    // the folder Claude Code itself uses: USERPROFILE on Windows (Git Bash's HOME may differ), HOME elsewhere
+    const isWindows = (await $.session.machine()).sysname === 'Windows_NT'
+    const home = (isWindows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? ''
     dir = `${home.replace(/\\/g, '/')}/.claude/progress`
 
     await $.command.register({
@@ -56,9 +57,9 @@ export const register: Register = on => {
         if (state === 'run' || (state === 'stale' && age < STALE_MS) || age < LINGER_MS) {
           jobs.push({
             id: String(j.id ?? f.name),
-            label: String(j.label ?? j.id ?? f.name),
+            label: String(j.label || j.id || f.name),
             pct: Number(j.pct ?? 0),
-            done: j.total ? Number(j.done) : undefined,
+            done: j.total ? Number(j.done ?? 0) : undefined,
             total: j.total ? Number(j.total) : undefined,
             msg: j.msg ? String(j.msg) : undefined,
             state,
@@ -66,6 +67,7 @@ export const register: Register = on => {
         }
       }
 
+      jobs.sort((a, b) => a.id.localeCompare(b.id)) // directory order varies by file system; rows must not jump
       const json = JSON.stringify(jobs)
       if (json !== lastJson) {
         lastJson = json

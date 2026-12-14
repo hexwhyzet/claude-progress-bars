@@ -17,8 +17,10 @@ const world = (
   now: () => number,
   env: Record<string, string> = { HOME },
   dir = DIR,
+  sysname = 'Darwin',
 ) => {
   mock.env(on, env)
+  on('session.machine', () => ({ value: { sysname, release: '1', machine: 'arm64', packageManagers: [] } }))
   on('command.register', () => ({ value: { command: 'progress' } }))
   // a POSIX host resolves `C:/...` against the cwd, so match on the tail
   const isDir = (path: string) => path === dir || path.endsWith(`/${dir}`)
@@ -77,7 +79,7 @@ test('a job dims after 30 s quiet and drops after 10 min; a finished one lingers
 test('on Windows the folder comes from USERPROFILE, not Git Bash HOME', async ($, on) => {
   const clock = mock.clock(on, { now: 0 })
   const env = { USERPROFILE: 'C:\\Users\\u', HOME: '/c/Users/u' }
-  world(on, { 'build.json': job('run', 0) }, clock.now, env, 'C:/Users/u/.claude/progress')
+  world(on, { 'build.json': job('run', 0) }, clock.now, env, 'C:/Users/u/.claude/progress', 'Windows_NT')
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(500)
 
@@ -113,4 +115,29 @@ test('the collapsed bar never drops when a job finishes and goes away', async ($
   delete files['a.json'] // gone after the linger
   await clock.advance(500)
   expect(await pct()).toBe(' 30%')
+})
+
+test('rows are sorted by id and a job without a label shows its id', async ($, on) => {
+  const clock = mock.clock(on, { now: 0 })
+  const raw = (id: string, label: string) => JSON.stringify({ id, label, pct: 10, state: 'run', updated: 0 })
+  world(on, { 'zeta.json': raw('zeta', 'Zeta'), 'alpha.json': raw('alpha', '') }, clock.now)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(500)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const all = (await ui.find({ type: 'Box' }))?.text ?? '' // the whole band, in document order
+  expect(all.indexOf('alpha ')).toBeGreaterThan(-1)
+  expect(all.indexOf('alpha ')).toBeLessThan(all.indexOf('Zeta '))
+  await ui.unmount()
+})
+
+test('a Linux session ignores USERPROFILE (WSL may share it)', async ($, on) => {
+  const clock = mock.clock(on, { now: 0 })
+  world(on, { 'build.json': job('run', 0) }, clock.now, { HOME, USERPROFILE: '/mnt/c/Users/u' }, DIR, 'Linux')
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(500)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Build/ }))?.text).toContain('Build')
+  await ui.unmount()
 })

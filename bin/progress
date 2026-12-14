@@ -15,10 +15,13 @@
 #   progress clear [ID]
 
 set -u
+LC_ALL=C; export LC_ALL  # JSON needs "66.67": awk prints "66,67" under locales with a decimal comma
+# Claude Code keeps ~/.claude in USERPROFILE on Windows; Git Bash's HOME may point elsewhere
+if [ -n "${USERPROFILE-}" ] && command -v cygpath >/dev/null 2>&1; then HOME=$(cygpath -u "$USERPROFILE"); fi
 DIR="${PROGRESS_DIR:-$HOME/.claude/progress}"
 mkdir -p "$DIR" || exit 1
 
-usage() { sed -n '9,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n 's/^#   \(progress .*\)/\1/p' "$0" >&2; exit 2; }
 now() { date +%s; }
 jobfile() { printf '%s/%s.json' "$DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_')"; }
 
@@ -47,6 +50,7 @@ update() {
         E = ENVIRON["OLD"]
         if (E !~ /^[ \t]*\{/) E = ""
         label = ENVIRON["LABEL"] != "" ? ENVIRON["LABEL"] : jstr(E, "label")
+        if (label == "") label = ENVIRON["ID"]
         msg = ENVIRON["MSG_SET"] != "" ? ENVIRON["MSG"] : jstr(E, "msg")
         pid = ENVIRON["PID"] != "" ? ENVIRON["PID"] : jnum(E, "pid")
         done = jnum(E, "done"); total = jnum(E, "total"); pct = jnum(E, "pct")
@@ -72,12 +76,18 @@ update() {
   fi
 }
 
-# stdin: command output. stdout: "pct done total msg" whenever the bar should move.
-# Splits on \r too, so in-place bars (tqdm, curl) count as lines. Done in awk itself
-# (regex RS: macOS awk, gawk, mawk, busybox) because `tr` in a pipe buffers until EOF.
+# stdin: command output. stdout: "pct done total msg" whenever the bar moves by 0.1% or more.
+# \r counts as a line end too, so in-place bars (tqdm, curl) are seen as they draw.
+# perl turns \r into \n without buffering (`tr` in a pipe holds output until EOF);
+# without perl, awk splits on a regex RS, which reads one record ahead, so the bar lags a step.
 parse() {
-  awk 'BEGIN { RS = "[\r\n]" }
-    function clock(  t) { srand(); t = srand(); return t }  # POSIX: srand() returns the previous seed
+  if command -v perl >/dev/null 2>&1; then
+    perl -e '$| = 1; while (sysread(STDIN, my $b, 4096)) { $b =~ tr/\r/\n/; print $b }' | awk "$PARSER"
+  else
+    awk -v 'RS=[\r\n]' "$PARSER"
+  fi
+}
+PARSER='
     function frac(s,   rest, off, st, ln, b, a, best) {
       best = ""; off = 0; rest = s
       while (match(rest, /[0-9]+ ?(\/|of) ?[0-9]+/)) {
@@ -97,16 +107,16 @@ parse() {
         if (p[2] + 0 > 0 && p[1] + 0 <= p[2] + 0) { P = 100 * p[1] / p[2]; D = p[1] + 0; T = p[2] + 0; return 1 } }
       return 0
     }
-    function emit() { printf "%.4g %s %s %s\n", P, D, T, M; fflush(); pending = 0; last = clock() }
+    function emit() { printf "%.4g %s %s %s\n", P, D, T, M; fflush(); pending = 0; last = int(P * 10) }
+    BEGIN { last = -1 }
     {
       line = $0; gsub(/\033\[[0-9;?]*[A-Za-z]/, "", line)
       if (!hit(line)) next
-      M = line; gsub(/[ \t]+/, " ", M); sub(/^ /, "", M); sub(/ $/, "", M); M = substr(M, 1, 80)
+      M = line; gsub(/[ \t]+/, " ", M); sub(/^ /, "", M); sub(/ $/, "", M)
       pending = 1
-      if (clock() != last || P >= 100) emit()  # at most one file write per second
+      if (int(P * 10) != last) emit()  # one file write per 0.1%: at most ~1000 per job
     }
     END { if (pending) emit() }'
-}
 
 # apply parse() output to job $1
 follow() {
@@ -198,19 +208,27 @@ selftest() {
   unset PROGRESS_SELFTEST  # the nested calls below must run the real commands
   set -e
   PROGRESS_DIR=$(mktemp -d); export PROGRESS_DIR; DIR=$PROGRESS_DIR; P=$0
-  ok() { printf '%s' "$1" | grep -q -- "$2" || { echo "FAIL: $3 — got: $1" >&2; exit 1; }; }
+  ok() { printf '%s' "$1" | grep -qF -- "$2" || { echo "FAIL: $3 — got: $1" >&2; exit 1; }; }  # literal match
   get() { tr -d '\n' <"$PROGRESS_DIR/$1.json"; }
   one() { printf '%s\n' "$1" | parse; }
   # parser
-  ok "$(one ' 45%|████▌     | 45/100 [00:01<00:01]')" '^45 - - ' 'tqdm line'
-  ok "$(one '[17/250] compiling')" '^6.8 17 250 ' 'N/M'
-  ok "$(one '3 of 60 tests')" '^5 3 60 ' 'N of M'
+  ok "$(one ' 45%|████▌     | 45/100 [00:01<00:01]')" '45 - - ' 'tqdm line'
+  ok "$(one '[17/250] compiling')" '6.8 17 250 ' 'N/M'
+  ok "$(one '3 of 60 tests')" '5 3 60 ' 'N of M'
   [ -z "$(one '12:30/14:00')$(one '1.5/2')$(one 'ratio 150%')" ] || { echo "FAIL: false positives" >&2; exit 1; }
+  # a line reaches the bar at once, not when the next one arrives (needs perl; see parse)
+  if command -v perl >/dev/null 2>&1; then
+    t0=$(now); t1=$( (printf '1/3\n'; sleep 2; printf '2/3\n') | parse | { read -r _; now; cat >/dev/null; })
+    [ $((t1 - t0)) -lt 2 ] || { echo "FAIL: parser waits for the next line" >&2; exit 1; }
+  fi
   # set / done / labels / escaping
   "$P" set up 17/250 -l 'Up "x" \ y' -m m1
-  ok "$(get up)" '"label":"Up \\"x\\" \\\\ y","pct":6.8,"done":17,"total":250,"msg":"m1"' 'set N/M'
-  "$P" set up 50; ok "$(get up)" '"label":"Up \\"x\\" \\\\ y","pct":50,' 'set keeps label'
+  ok "$(get up)" '"label":"Up \"x\" \\ y","pct":6.8,"done":17,"total":250,"msg":"m1"' 'set N/M'
+  "$P" set up 50; ok "$(get up)" '"label":"Up \"x\" \\ y","pct":50,' 'set keeps label'
   "$P" done up; ok "$(get up)" '"pct":100,"done":250,"total":250' 'done fills total'
+  LC_ALL=ru_RU.UTF-8 LC_NUMERIC=ru_RU.UTF-8 "$P" set frac 2/3; ok "$(get frac)" '"pct":66.67,' 'decimal point under any locale'
+  "$P" set nolabel 5; ok "$(get nolabel)" '"label":"nolabel"' 'label defaults to id'
+  ok "$("$P" 2>&1)" 'progress set ID 42' 'usage text'
   # run: output mirrored, exit code kept
   out=$("$P" run -l R -- sh -c 'echo 1/2; echo 2/2')
   ok "$out" '2/2' 'run mirrors output'
@@ -253,6 +271,7 @@ case $cmd in
   done | fail) opts "$@"; [ -n "$A1" ] || usage; update "$A1" "$cmd" "" "" "" ;;
   pipe)
     opts "$@"; [ -n "$A1" ] || usage
+    trap 'MSG=interrupted MSG_SET=1 update "$A1" fail "" "" ""; exit 130' INT TERM
     MSG_SET= parse | follow "$A1"
     pct=$(cat "$(jobfile "$A1")" 2>/dev/null | tr -d '\r\n' | awk "$JSONLIB"'{ print int(jnum($0, "pct")) }')
     # the exit code upstream of a pipe is unknown: only a stream that reached 100% counts as done
