@@ -10,7 +10,7 @@ Any language can write that file directly; this CLI is the convenient way.
   progress done ID | progress fail ID [-m why]
   progress run [-l LABEL] -- CMD ...   # runs CMD, parses NN% / N/M from its output
   CMD 2>&1 | progress pipe ID          # same parser on stdin
-  progress ls [--line] [--watch]       # render bars
+  progress ls [--watch]                # render bars
   progress clear [ID]
 """
 import json, os, re, subprocess, sys, time
@@ -220,13 +220,6 @@ def fmt(j, width=WIDTH, color=True):
 
 def cmd_ls(args):
     color = "--plain" not in args
-    if "--json" in args:
-        print(json.dumps(jobs()))
-        return
-    if "--line" in args:  # compact, for status lines
-        js = jobs()
-        print("  ".join(fmt(j, 10, color) for j in js[:3]) + ("  +%d" % (len(js) - 3) if len(js) > 3 else ""))
-        return
     if "--watch" in args:
         try:
             while True:
