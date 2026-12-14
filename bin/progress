@@ -1,306 +1,265 @@
-#!/usr/bin/env python3
-"""progress — universal progress reporting, shown by every Claude Code session.
+#!/bin/sh
+# progress — universal progress reporting, shown by every Claude Code session.
+# POSIX sh + awk only: runs on macOS, Linux and Git Bash (Windows) with nothing installed.
+#
+# State: one JSON file per job in ~/.claude/progress/<id>.json
+#   {"id","label","pct","done","total","msg","state":"run|done|fail","pid","updated"}
+# Any language can write that file directly; this CLI is the convenient way.
+#
+#   progress set ID 42                    # 42%
+#   progress set ID 17/250 -l "Upload" -m "file.bin"
+#   progress done ID | progress fail ID [-m why]
+#   progress run [-l LABEL] -- CMD ...    # runs CMD, parses NN% / N/M from its output
+#   CMD 2>&1 | progress pipe ID           # same parser on stdin
+#   progress ls [--watch]                 # render bars
+#   progress clear [ID]
 
-State: one JSON file per job in ~/.claude/progress/<id>.json
-  {"id", "label", "done", "total", "pct", "msg", "state": run|done|fail, "pid", "updated"}
-Any language can write that file directly; this CLI is the convenient way.
+set -u
+DIR="${PROGRESS_DIR:-$HOME/.claude/progress}"
+mkdir -p "$DIR" || exit 1
 
-  progress set ID 42            # 42%
-  progress set ID 17/250 -l "Upload" -m "file.bin"
-  progress done ID | progress fail ID [-m why]
-  progress run [-l LABEL] -- CMD ...   # runs CMD, parses NN% / N/M from its output
-  CMD 2>&1 | progress pipe ID          # same parser on stdin
-  progress ls [--watch]                # render bars
-  progress clear [ID]
-"""
-import json, os, re, subprocess, sys, time
+usage() { sed -n '9,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+now() { date +%s; }
+jobfile() { printf '%s/%s.json' "$DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_')"; }
 
-DIR = os.path.expanduser("~/.claude/progress")
-STALE = 600        # running job not updated for 10 min -> hidden
-PURGE = 86400      # job files older than a day are deleted
-LINGER = 8         # finished jobs stay visible this many seconds
-WIDTH = 20
-os.makedirs(DIR, exist_ok=True)
+# Shared JSON readers for the flat one-line objects this protocol uses.
+JSONLIB='
+function jstr(s, k,   v) {
+  if (!match(s, "\"" k "\"[ \t]*:[ \t]*\"([^\"\\\\]|\\\\.)*\"")) return ""
+  v = substr(s, RSTART, RLENGTH); sub(/^"[^"]*"[ \t]*:[ \t]*"/, "", v); sub(/"$/, "", v)
+  gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v); return v
+}
+function jnum(s, k,   v) {
+  if (!match(s, "\"" k "\"[ \t]*:[ \t]*-?[0-9.]+([eE][-+]?[0-9]+)?")) return ""
+  v = substr(s, RSTART, RLENGTH); sub(/^"[^"]*"[ \t]*:[ \t]*/, "", v); return v + 0
+}'
 
+# update ID STATE PCT DONE TOTAL — empty arguments keep the stored value.
+# Globals: LABEL (empty keeps), MSG + MSG_SET=1 (replace msg), PID (empty keeps).
+update() {
+  f=$(jobfile "$1")
+  pct=$(
+    OLD=$([ -f "$f" ] && tr -d '\r\n' <"$f") ID=$1 ST=$2 PCT=$3 DONE=$4 TOTAL=$5 \
+    LABEL=${LABEL-} MSG=${MSG-} MSG_SET=${MSG_SET-} PID=${PID-} NOW=$(now) OUT="$f.$$.tmp" \
+    awk "$JSONLIB"'
+      function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/[\001-\037]/, " ", s); return s }
+      BEGIN {
+        E = ENVIRON["OLD"]
+        if (E !~ /^[ \t]*\{/) E = ""
+        label = ENVIRON["LABEL"] != "" ? ENVIRON["LABEL"] : jstr(E, "label")
+        msg = ENVIRON["MSG_SET"] != "" ? ENVIRON["MSG"] : jstr(E, "msg")
+        pid = ENVIRON["PID"] != "" ? ENVIRON["PID"] : jnum(E, "pid")
+        done = jnum(E, "done"); total = jnum(E, "total"); pct = jnum(E, "pct")
+        if (ENVIRON["TOTAL"] != "") { done = ENVIRON["DONE"] + 0; total = ENVIRON["TOTAL"] + 0
+          pct = total > 0 ? 100 * done / total : 0 }
+        if (ENVIRON["PCT"] != "") pct = ENVIRON["PCT"] + 0
+        st = ENVIRON["ST"]
+        if (st == "done") { pct = 100; if (total != "") done = total }
+        if (pct == "" || pct < 0) pct = 0; if (pct > 100) pct = 100
+        out = sprintf("{\"id\":\"%s\",\"label\":\"%s\",\"pct\":%.4g", esc(ENVIRON["ID"]), esc(label), pct)
+        if (total != "") out = out sprintf(",\"done\":%.10g,\"total\":%.10g", done, total)
+        if (msg != "") out = out sprintf(",\"msg\":\"%s\"", esc(msg))
+        if (pid != "") out = out sprintf(",\"pid\":%d", pid)
+        out = out sprintf(",\"state\":\"%s\",\"updated\":%d}", st, ENVIRON["NOW"])
+        print out > ENVIRON["OUT"]; close(ENVIRON["OUT"])
+        print int(pct)
+      }'
+  ) || return 1
+  mv -f "$f.$$.tmp" "$f"  # atomic: readers never see half a file
+  if [ -t 2 ]; then  # OSC 9;4: tab progress in Ghostty, iTerm2, WezTerm, Windows Terminal
+    case $2 in run) c=1 ;; fail) c=2 ;; *) c=0 ;; esac
+    printf '\033]9;4;%s;%s\007' "$c" "$pct" >&2
+  fi
+}
 
-def path(jid):
-    return os.path.join(DIR, re.sub(r"[^\w.-]", "_", jid) + ".json")
+# stdin: command output. stdout: "pct done total msg" whenever the bar should move.
+# Splits on \r too, so in-place bars (tqdm, curl) count as lines. Done in awk itself
+# (regex RS: macOS awk, gawk, mawk, busybox) because `tr` in a pipe buffers until EOF.
+parse() {
+  awk 'BEGIN { RS = "[\r\n]" }
+    function clock(  t) { srand(); t = srand(); return t }  # POSIX: srand() returns the previous seed
+    function frac(s,   rest, off, st, ln, b, a, best) {
+      best = ""; off = 0; rest = s
+      while (match(rest, /[0-9]+ ?(\/|of) ?[0-9]+/)) {
+        st = off + RSTART; ln = RLENGTH
+        b = st > 1 ? substr(s, st - 1, 1) : ""; a = substr(s, st + ln, 1)
+        if (b !~ /[0-9.:\/]/ && a !~ /[0-9.:\/]/) best = substr(s, st, ln)
+        off = st; rest = substr(s, st + 1)
+      }
+      return best
+    }
+    function hit(s,   rest, v, f, p) {
+      v = ""; rest = s
+      while (match(rest, /[0-9]+(\.[0-9]+)? ?%/)) { v = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH) }
+      if (v != "") { sub(/ ?%$/, "", v); if (v + 0 <= 100) { P = v + 0; D = "-"; T = "-"; return 1 } }
+      f = frac(s)
+      if (f != "") { split(f, p, / ?(\/|of) ?/)
+        if (p[2] + 0 > 0 && p[1] + 0 <= p[2] + 0) { P = 100 * p[1] / p[2]; D = p[1] + 0; T = p[2] + 0; return 1 } }
+      return 0
+    }
+    function emit() { printf "%.4g %s %s %s\n", P, D, T, M; fflush(); pending = 0; last = clock() }
+    {
+      line = $0; gsub(/\033\[[0-9;?]*[A-Za-z]/, "", line)
+      if (!hit(line)) next
+      M = line; gsub(/[ \t]+/, " ", M); sub(/^ /, "", M); sub(/ $/, "", M); M = substr(M, 1, 80)
+      pending = 1
+      if (clock() != last || P >= 100) emit()  # at most one file write per second
+    }
+    END { if (pending) emit() }'
+}
 
+# apply parse() output to job $1
+follow() {
+  while read -r p d t m; do
+    if [ "$d" = - ]; then MSG=$m MSG_SET=1 update "$1" run "$p" "" ""
+    else MSG=$m MSG_SET=1 update "$1" run "" "$d" "$t"; fi
+  done
+}
 
-def load(jid):
-    try:
-        with open(path(jid)) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {"id": jid}
+cmd_run() {
+  LABEL=
+  if [ "${1-}" = -l ]; then LABEL=${2-}; shift 2 || usage; fi
+  if [ "${1-}" = -- ]; then shift; fi
+  [ $# -gt 0 ] || usage
+  jid="$(basename "$1")-$$"
+  [ -n "$LABEL" ] || LABEL=$(printf '%s ' "$@" | cut -c1-40 | sed 's/ *$//')
+  PID=$$
+  update "$jid" run 0 "" ""
+  rcf=$(mktemp "${TMPDIR:-/tmp}/progress.XXXXXX") || exit 1
+  trap 'MSG=interrupted MSG_SET=1 update "$jid" fail "" "" ""; rm -f "$rcf"; exit 130' INT TERM
+  # raw output goes to our stdout through fd 3; a copy feeds the parser
+  { { PYTHONUNBUFFERED=1 "$@" 2>&1; echo $? >"$rcf"; } | tee /dev/fd/3 | parse | follow "$jid"; } 3>&1
+  rc=$(cat "$rcf" 2>/dev/null); rm -f "$rcf"
+  rc=${rc:-1}
+  if [ "$rc" -eq 0 ]; then update "$jid" done "" "" ""
+  else MSG="exit $rc" MSG_SET=1 update "$jid" fail "" "" ""; fi
+  exit "$rc"
+}
 
+# list jobs to stdout, dropping files a day old; $1 = bar width, $2 = 1 for color
+render() {
+  find "$DIR" -name '*.json' -mtime +0 -exec rm -f {} + 2>/dev/null  # every `run` makes a new file
+  for f in "$DIR"/*.json; do
+    [ -f "$f" ] || continue
+    printf '%s\n' "$(tr -d '\r\n\t' <"$f")"
+  done | NOW=$(now) W=$1 C=$2 awk "$JSONLIB"'
+    function bar(p, w,   c, f, e, s, i) {
+      c = p / 100 * w; f = int(c); e = int((c - f) * 8); s = ""
+      for (i = 0; i < f; i++) s = s "█"
+      if (f < w && e > 0) { s = s B[e]; f++ }
+      for (i = f; i < w; i++) s = s "·"
+      return s
+    }
+    BEGIN {
+      split("▏ ▎ ▍ ▌ ▋ ▊ ▉", B, " ")
+      ICON["run"] = "●"; ICON["done"] = "✔"; ICON["fail"] = "✘"; ICON["stale"] = "○"
+      COL["run"] = "36"; COL["done"] = "32"; COL["fail"] = "31"; COL["stale"] = "2"
+      now = ENVIRON["NOW"]; w = ENVIRON["W"]; n = 0
+    }
+    /^[ \t]*\{/ {
+      st = jstr($0, "state"); if (st == "") st = "run"
+      age = now - jnum($0, "updated"); pid = jnum($0, "pid")
+      if (st == "run" && (age > 600 || (pid != "" && system("kill -0 " int(pid) " 2>/dev/null") != 0))) st = "stale"
+      if (st != "run" && age > 8) next
+      if (!(st in ICON)) st = "run"
+      p = jnum($0, "pct") + 0; if (p < 0) p = 0; if (p > 100) p = 100
+      label = jstr($0, "label"); if (label == "") label = jstr($0, "id")
+      tot = jnum($0, "total"); fr = tot != "" ? sprintf(" %g/%g", jnum($0, "done"), tot) : ""
+      s = sprintf("%s %s %s %3d%%%s", ICON[st], label, bar(p, w), p, fr)
+      msg = jstr($0, "msg")
+      if (ENVIRON["C"] == "1") { s = "\033[" COL[st] "m" s "\033[0m"; if (msg != "") msg = "\033[2m" msg "\033[0m" }
+      print s; if (msg != "") print "    " msg; n++
+    }
+    END { if (n == 0) print (ENVIRON["C"] == "1" ? "\033[2mno active progress\033[0m" : "no active progress") }'
+}
 
-def save(job):
-    job["updated"] = time.time()
-    tmp = path(job["id"]) + ".%d.tmp" % os.getpid()
-    with open(tmp, "w") as f:
-        json.dump(job, f)
-    os.replace(tmp, path(job["id"]))  # atomic: readers never see half a file
-    osc(job)
+cmd_ls() {
+  color=0; [ -t 1 ] && color=1
+  if [ "${1-}" = --watch ]; then
+    trap 'exit 0' INT
+    while :; do out=$(render 30 "$color"); printf '\033[H\033[J%s\n' "$out"; sleep 1; done
+  fi
+  render 30 "$color"
+}
 
+# Collect -l / -m from anywhere in the arguments; the rest stays positional.
+opts() {
+  LABEL= MSG= MSG_SET= A1= A2=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -l) LABEL=${2-}; shift 2 || usage ;;
+      -m) MSG=${2-}; MSG_SET=1; shift 2 || usage ;;
+      *) if [ -z "$A1" ]; then A1=$1; else A2=$1; fi; shift ;;
+    esac
+  done
+}
 
-def osc(job):
-    # OSC 9;4: tab/dock progress in Ghostty, iTerm2, Windows Terminal, WezTerm, Konsole…
-    if not sys.stderr.isatty():
-        return
-    st = job.get("state", "run")
-    code = {"run": 1, "fail": 2}.get(st, 0)
-    pct = int(job.get("pct") or 0)
-    sys.stderr.write("\033]9;4;%d;%d\007" % (code, pct))
-    sys.stderr.flush()
+selftest() {
+  unset PROGRESS_SELFTEST  # the nested calls below must run the real commands
+  set -e
+  PROGRESS_DIR=$(mktemp -d); export PROGRESS_DIR; DIR=$PROGRESS_DIR; P=$0
+  ok() { printf '%s' "$1" | grep -q -- "$2" || { echo "FAIL: $3 — got: $1" >&2; exit 1; }; }
+  get() { tr -d '\n' <"$PROGRESS_DIR/$1.json"; }
+  one() { printf '%s\n' "$1" | parse; }
+  # parser
+  ok "$(one ' 45%|████▌     | 45/100 [00:01<00:01]')" '^45 - - ' 'tqdm line'
+  ok "$(one '[17/250] compiling')" '^6.8 17 250 ' 'N/M'
+  ok "$(one '3 of 60 tests')" '^5 3 60 ' 'N of M'
+  [ -z "$(one '12:30/14:00')$(one '1.5/2')$(one 'ratio 150%')" ] || { echo "FAIL: false positives" >&2; exit 1; }
+  # set / done / labels / escaping
+  "$P" set up 17/250 -l 'Up "x" \ y' -m m1
+  ok "$(get up)" '"label":"Up \\"x\\" \\\\ y","pct":6.8,"done":17,"total":250,"msg":"m1"' 'set N/M'
+  "$P" set up 50; ok "$(get up)" '"label":"Up \\"x\\" \\\\ y","pct":50,' 'set keeps label'
+  "$P" done up; ok "$(get up)" '"pct":100,"done":250,"total":250' 'done fills total'
+  # run: output mirrored, exit code kept
+  out=$("$P" run -l R -- sh -c 'echo 1/2; echo 2/2')
+  ok "$out" '2/2' 'run mirrors output'
+  ok "$(cat "$PROGRESS_DIR"/sh-*.json)" '"state":"done"' 'run done'
+  rm -f "$PROGRESS_DIR"/sh-*.json
+  set +e; "$P" run -- sh -c 'exit 3' >/dev/null; rc=$?; set -e
+  [ "$rc" = 3 ] || { echo "FAIL: run exit code $rc" >&2; exit 1; }
+  ok "$(cat "$PROGRESS_DIR"/sh-*.json)" '"state":"fail"' 'run fail'
+  rm -f "$PROGRESS_DIR"/sh-*.json
+  # pipe: done only at 100%
+  printf '10%%\n40%%\n' | "$P" pipe p1; ok "$(get p1)" '"state":"fail"' 'pipe short'
+  printf '50%%\n100%%\n' | "$P" pipe p2; ok "$(get p2)" '"state":"done"' 'pipe full'
+  # ls: bar, hiding, purge, junk
+  "$P" clear
+  "$P" set live 50 -l Live
+  echo null >"$PROGRESS_DIR/bad.json"
+  printf '{"id":"recent","state":"done","pct":5,"updated":%s}' "$(($(now) - 20))" >"$PROGRESS_DIR/recent.json"
+  printf '{"id":"old","state":"run","pct":5,"updated":1}' >"$PROGRESS_DIR/old.json"
+  touch -t 200001010000 "$PROGRESS_DIR/old.json"
+  out=$("$P" ls)
+  [ "$out" = "● Live ███████████████···············  50%" ] || { echo "FAIL: ls — got: $out" >&2; exit 1; }
+  [ "$(cd "$PROGRESS_DIR" && ls | tr '\n' ' ')" = "bad.json live.json recent.json " ] || { echo "FAIL: purge" >&2; exit 1; }
+  rm -rf "$PROGRESS_DIR"
+  echo ok
+}
 
-
-def parse_value(s):
-    """'42' / '42%' -> (42, None, None); '17/250' -> (6.8, 17, 250)."""
-    s = s.strip().rstrip("%")
-    if "/" in s:
-        d, t = s.split("/", 1)
-        d, t = float(d), float(t)
-        return (100.0 * d / t if t else 0.0), d, t
-    return float(s), None, None
-
-
-def update(jid, pct=None, done=None, total=None, label=None, msg=None, state="run", pid=None):
-    job = load(jid)
-    job["id"] = jid
-    if pct is not None:
-        job["pct"] = max(0.0, min(100.0, pct))
-    if done is not None:
-        job["done"], job["total"] = done, total
-    if label:
-        job["label"] = label
-    if msg is not None:
-        job["msg"] = msg
-    job["state"] = state
-    if pid:  # only run/pipe know a process to watch; `set` relies on STALE
-        job["pid"] = pid
-    if state == "done":
-        job["pct"] = 100.0
-        if job.get("total"):
-            job["done"] = job["total"]
-    save(job)
-
-
-# tqdm "45%|", pip, curl -#, rsync "45%", wget "45%", "[17/250]", "17 of 250"
-PCT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?%")
-FRAC_RE = re.compile(r"(?<![\d.:/])(\d+)\s?(?:/|of)\s?(\d+)(?![\d.:/])")
-
-
-def parse_line(line):
-    m = PCT_RE.findall(line)
-    if m:
-        v = float(m[-1])
-        if v <= 100:
-            return v, None, None
-    m = FRAC_RE.findall(line)
-    if m:
-        d, t = map(int, m[-1])
-        if 0 < t and d <= t:
-            return 100.0 * d / t, d, t
-    return None
-
-
-def stream(src, jid, label, pid, echo):
-    """Read src in chunks; \\r-updated bars (tqdm, curl) count as lines."""
-    buf, last = b"", 0.0
-    fd = src.fileno()
-    while True:
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            break
-        if echo:
-            echo.write(chunk)
-            echo.flush()
-        buf += chunk
-        parts = re.split(rb"[\r\n]", buf)
-        buf = parts.pop()
-        for raw in reversed(parts):  # newest first, take one hit per chunk
-            line = raw.decode("utf-8", "replace")
-            hit = parse_line(line)
-            if hit:
-                now = time.time()
-                if now - last > 0.2 or hit[0] >= 100:  # throttle file writes
-                    msg = re.sub(r"\s+", " ", re.sub(r"\x1b\[[\d;]*[A-Za-z]", "", line)).strip()[:80]
-                    update(jid, hit[0], hit[1], hit[2], label, msg, pid=pid)
-                    last = now
-                break
-
-
-def cmd_run(args):
-    label = None
-    if args[:1] == ["-l"]:
-        label, args = args[1], args[2:]
-    if args[:1] == ["--"]:
-        args = args[1:]
-    if not args:
-        sys.exit("usage: progress run [-l LABEL] -- CMD ...")
-    jid = "%s-%d" % (os.path.basename(args[0]), os.getpid())
-    label = label or " ".join(args)[:40]
-    update(jid, 0, label=label, pid=os.getpid())
-    env = dict(os.environ, PYTHONUNBUFFERED="1")
-    try:
-        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
-    except OSError as e:
-        update(jid, label=label, msg=str(e), state="fail")
-        sys.exit(127)
-    try:
-        stream(p.stdout, jid, label, os.getpid(), sys.stdout.buffer)
-        rc = p.wait()
-    except KeyboardInterrupt:
-        p.terminate()
-        rc = 130
-    update(jid, label=label, msg=None if rc == 0 else "exit %d" % rc, state="done" if rc == 0 else "fail")
-    sys.exit(rc)
-
-
-def jobs():
-    out, now = [], time.time()
-    for name in sorted(os.listdir(DIR)):
-        if not name.endswith(".json"):
-            continue
-        try:
-            with open(os.path.join(DIR, name)) as f:
-                j = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(j, dict):
-            continue
-        age = now - j.get("updated", 0)
-        if age > PURGE:  # every `run` makes a new file; nothing else cleans them up
-            try:
-                os.remove(os.path.join(DIR, name))
-            except OSError:
-                pass
-            continue
-        st = j.get("state", "run")
-        if st == "run" and (age > STALE or not alive(j.get("pid"))):
-            st = j["state"] = "stale"
-        if st != "run" and age > LINGER:
-            continue
-        out.append(j)
-    return out
-
-
-def alive(pid):
-    if not pid:
-        return True
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except (PermissionError, ValueError, OverflowError):
-        return True
-
-
-BLOCKS = " ▏▎▍▌▋▊▉█"
-
-
-def bar(pct, width=WIDTH):
-    cells = pct / 100.0 * width
-    full = int(cells)
-    eighth = int((cells - full) * 8)
-    part = BLOCKS[eighth] if full < width and eighth else ""
-    return ("█" * full + part).ljust(width, "·")
-
-
-COLOR = {"run": "36", "done": "32", "fail": "31", "stale": "2"}
-ICON = {"run": "◐", "done": "✔", "fail": "✘", "stale": "…"}
-
-
-def fmt(j, width=WIDTH, color=True):
-    st = j.get("state", "run")
-    pct = float(j.get("pct") or 0)
-    label = j.get("label") or j.get("id")
-    frac = ""
-    if j.get("total"):
-        frac = " %g/%g" % (j["done"], j["total"])
-    icon = ICON[st]
-    if st == "run":
-        icon = "◐◓◑◒"[int(time.time() * 2) % 4]
-    s = "%s %s %s %3.0f%%%s" % (icon, label, bar(pct, width), pct, frac)
-    return "\033[%sm%s\033[0m" % (COLOR[st], s) if color else s
-
-
-def cmd_ls(args):
-    color = sys.stdout.isatty()
-    if "--watch" in args:
-        try:
-            while True:
-                lines = [fmt(j, 30, color) + ("\n    \033[2m%s\033[0m" % j["msg"] if j.get("msg") else "") for j in jobs()]
-                sys.stdout.write("\033[H\033[J" + ("\n".join(lines) or "\033[2mno active progress\033[0m") + "\n")
-                sys.stdout.flush()
-                time.sleep(0.5)
-        except KeyboardInterrupt:
-            return
-    for j in jobs():
-        print(fmt(j, 30, color))
-
-
-def main(argv):
-    if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__.strip())
-        return
-    cmd, rest = argv[0], argv[1:]
-    opts = {}
-    pos = []
-    i = 0
-    while i < len(rest) and cmd not in ("run",):
-        if rest[i] in ("-l", "-m") and i + 1 < len(rest):
-            opts[rest[i]] = rest[i + 1]
-            i += 2
-        else:
-            pos.append(rest[i])
-            i += 1
-    if cmd == "set" and len(pos) == 2:
-        pct, d, t = parse_value(pos[1])
-        update(pos[0], pct, d, t, opts.get("-l"), opts.get("-m"))
-    elif cmd in ("done", "fail") and pos:
-        update(pos[0], label=opts.get("-l"), msg=opts.get("-m"), state=cmd)
-    elif cmd == "pipe" and pos:
-        stream(sys.stdin, pos[0], opts.get("-l"), os.getppid(), None)
-        # the exit code upstream of a pipe is unknown: only a stream that reached 100% counts as done
-        pct = float(load(pos[0]).get("pct") or 0)
-        if pct >= 100:
-            update(pos[0], label=opts.get("-l"), state="done")
-        else:
-            update(pos[0], label=opts.get("-l"), msg="stream ended at %.0f%%" % pct, state="fail")
-    elif cmd == "run":
-        cmd_run(rest)
-    elif cmd == "ls":
-        cmd_ls(rest)
-    elif cmd == "clear":
-        for name in os.listdir(DIR):
-            if not pos or name == os.path.basename(path(pos[0])):
-                os.remove(os.path.join(DIR, name))
-    else:
-        sys.exit(__doc__.strip())
-
-
-if __name__ == "__main__":
-    if os.environ.get("PROGRESS_SELFTEST"):
-        assert parse_line(" 45%|████▌     | 45/100 [00:01<00:01]") == (45.0, None, None)
-        assert parse_line("[17/250] compiling") == (6.8, 17, 250)
-        assert parse_line("12:30/14:00") is None and parse_line("1.5/2") is None
-        assert parse_line("ratio 150%") is None
-        assert parse_value("17/250") == (6.8, 17.0, 250.0) and parse_value("42%")[0] == 42
-        assert bar(50, 4) == "██··" and bar(100, 4) == "████"
-        # purge deletes only files a day old; recent finished jobs stay on disk, merely hidden
-        import tempfile
-        DIR = tempfile.mkdtemp()
-        now = time.time()
-        for jid, st, age in [("live", "run", 0), ("recent", "done", 20), ("old_run", "run", 2 * PURGE), ("old_done", "done", 2 * PURGE)]:
-            with open(path(jid), "w") as f:
-                json.dump({"id": jid, "state": st, "pct": 5, "updated": now - age}, f)
-        with open(path("bad"), "w") as f:
-            f.write("null")
-        assert [j["id"] for j in jobs()] == ["live"]
-        assert sorted(os.listdir(DIR)) == ["bad.json", "live.json", "recent.json"]
-        print("ok")
-    else:
-        main(sys.argv[1:])
+if [ -n "${PROGRESS_SELFTEST-}" ]; then selftest; exit; fi
+cmd=${1-}; [ $# -gt 0 ] && shift
+case $cmd in
+  set)
+    opts "$@"; { [ -n "$A1" ] && [ -n "$A2" ]; } || usage
+    v=${A2%\%}
+    case $v in
+      */*) d=${v%%/*} t=${v#*/}
+           printf '%s %s' "$d" "$t" | grep -Eq '^[0-9.]+ [0-9.]+$' || usage
+           update "$A1" run "" "$d" "$t" ;;
+      *) printf '%s' "$v" | grep -Eq '^[0-9.]+$' || usage
+         update "$A1" run "$v" "" "" ;;
+    esac ;;
+  done | fail) opts "$@"; [ -n "$A1" ] || usage; update "$A1" "$cmd" "" "" "" ;;
+  pipe)
+    opts "$@"; [ -n "$A1" ] || usage
+    MSG_SET= parse | follow "$A1"
+    pct=$(cat "$(jobfile "$A1")" 2>/dev/null | tr -d '\r\n' | awk "$JSONLIB"'{ print int(jnum($0, "pct")) }')
+    # the exit code upstream of a pipe is unknown: only a stream that reached 100% counts as done
+    if [ "${pct:-0}" -ge 100 ]; then update "$A1" done "" "" ""
+    else MSG="stream ended at ${pct:-0}%" MSG_SET=1 update "$A1" fail "" "" ""; fi ;;
+  run) cmd_run "$@" ;;
+  ls) cmd_ls "$@" ;;
+  clear) if [ $# -gt 0 ]; then rm -f "$(jobfile "$1")"; else rm -f "$DIR"/*.json; fi ;;
+  *) usage ;;
+esac

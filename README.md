@@ -9,7 +9,8 @@ it shows up as a bar above your prompt. Claude knows about it too, and wraps its
 
 ![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?style=flat-square)
 ![zero dependencies](https://img.shields.io/badge/dependencies-zero-4EBA65?style=flat-square)
-![python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![POSIX sh](https://img.shields.io/badge/CLI-POSIX_sh_%2B_awk-555?style=flat-square)
+![macOS · Linux · Windows](https://img.shields.io/badge/macOS_·_Linux_·_Windows-supported-555?style=flat-square)
 
 <br>
 
@@ -136,7 +137,8 @@ for i in range(1, 101):
 
 ## 📝 Notes
 
-- Requires `python3` for the CLI; the Claude Code side needs nothing else. The CLI also emits OSC 9;4, so Ghostty, iTerm2, WezTerm and Windows Terminal show progress on the tab.
+- Nothing to install: the CLI is POSIX `sh` + `awk`, present on macOS and Linux, and on Windows in Git Bash, which Claude Code runs commands through. Windows has not been tested on a real machine yet.
+- The CLI also emits OSC 9;4, so Ghostty, iTerm2, WezTerm and Windows Terminal show progress on the tab.
 - A job killed with `kill -9` can't report its end: it dims after 30 s and is dropped after 10 min.
 - Job files older than a day are deleted automatically.
 - Progress parsing takes the **last** `NN%` or `N/M` on each line, ignoring values above 100 % and time-like `12:30/14:00`.

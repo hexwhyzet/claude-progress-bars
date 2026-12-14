@@ -10,17 +10,23 @@ const BAND = {
   props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10 },
 } as const
 
-// The job folder in memory: file name -> text. Every file looks freshly written.
-const world = (on: On, files: Record<string, string>, now: () => number) => {
-  on('process.run', () => ({
-    value: { exitCode: 0, stdout: `${HOME}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
-  }))
+// The job folder in memory at `dir`: file name -> text. Every file looks freshly written.
+const world = (
+  on: On,
+  files: Record<string, string>,
+  now: () => number,
+  env: Record<string, string> = { HOME },
+  dir = DIR,
+) => {
+  mock.env(on, env)
   on('command.register', () => ({ value: { command: 'progress' } }))
-  on('fs.exists', () => ({ value: true }))
-  on('fs.list', () => ({
-    value: Object.keys(files).map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: now() })),
+  // a POSIX host resolves `C:/...` against the cwd, so match on the tail
+  const isDir = (path: string) => path === dir || path.endsWith(`/${dir}`)
+  on('fs.exists', (_, e) => ({ value: isDir(e.path) }))
+  on('fs.list', (_, e) => ({
+    value: !isDir(e.path) ? [] : Object.keys(files).map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: now() })),
   }))
-  on('fs.read', (_, e) => ({ value: files[e.path.slice(DIR.length + 1)] }))
+  on('fs.read', (_, e) => ({ value: files[e.path.split('/').pop() ?? ''] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 }
 
@@ -66,4 +72,16 @@ test('a job dims after 30 s quiet and drops after 10 min; a finished one lingers
   expect(await icon()).toBe('✔ ')
   await clock.advance(8_500)
   expect(await icon()).toBeUndefined()
+})
+
+test('on Windows the folder comes from USERPROFILE, not Git Bash HOME', async ($, on) => {
+  const clock = mock.clock(on, { now: 0 })
+  const env = { USERPROFILE: 'C:\\Users\\u', HOME: '/c/Users/u' }
+  world(on, { 'build.json': job('run', 0) }, clock.now, env, 'C:/Users/u/.claude/progress')
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(500)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Build/ }))?.text).toContain('Build')
+  await ui.unmount()
 })

@@ -26,8 +26,9 @@ export const register: Register = on => {
   let lastJson = ''
 
   on('session.start', async ($, e, next) => {
-    const home = (await $.process.run(['printenv', 'HOME'])).stdout.trim()
-    dir = `${home}/.claude/progress`
+    // Windows: USERPROFILE (HOME there may be Git Bash's /c/Users/... form); elsewhere HOME
+    const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''
+    dir = `${home.replace(/\\/g, '/')}/.claude/progress`
 
     await $.command.register({
       name: 'progress',
@@ -78,7 +79,8 @@ export const register: Register = on => {
   // Tell every session's model the tool exists; the path points inside this plugin.
   on('prompt.compose', async ($, e, next) => {
     const r = await next(e)
-    const cli = `${$.plugin.root}/bin/progress`
+    // forward slashes and quotes: the path must survive Git Bash on Windows
+    const cli = `"${$.plugin.root.replace(/\\/g, '/')}/bin/progress"`
     const text = [
       '# Progress bars',
       `The user sees live progress bars above the prompt for jobs reported through \`${cli}\`. Call it by that full path: it may not be on PATH.`,
