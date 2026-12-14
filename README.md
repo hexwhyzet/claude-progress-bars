@@ -21,7 +21,7 @@ it shows up as a bar above your prompt. Claude knows about it too, and wraps its
 
 ## ✨ Why
 
-Long jobs are the worst part of working with an agent: Claude starts a build in the background and you're left guessing. **progress-bars** gives every job a live bar right where you're looking, and a toast the moment it's done.
+Long jobs are the worst part of working with an agent: Claude starts a build in the background and you're left guessing. **progress-bars** gives every job a live bar right where you're looking, in every session at once.
 
 |  |  |
 |---|---|
@@ -74,7 +74,7 @@ progress done deploy
 | `CMD 2>&1 \| progress pipe ID [-l LABEL]` | Same parser on a stream you already have. A pipe hides the exit code, so it ends ✔ only at 100 %, otherwise ✘. |
 | `progress set ID 42` | Set a job to 42 %. |
 | `progress set ID 17/250 [-l LABEL] [-m MSG]` | Set a job by count, with an optional label and status message. |
-| `progress done ID` · `progress fail ID [-m WHY]` | Finish a job — the bar turns green or red and a toast pops up. |
+| `progress done ID` · `progress fail ID [-m WHY]` | Finish a job — the bar turns green or red. |
 | `progress ls [--watch]` | Show jobs in any terminal; `--watch` is a live dashboard. |
 | `progress clear [ID]` | Remove one job, or all of them. |
 
@@ -92,7 +92,7 @@ progress done deploy
 ```mermaid
 flowchart LR
     A["progress run / set<br/>your script · any language"] -->|atomic write| F[("~/.claude/progress/#60;id#62;.json")]
-    F -->|polled every 0.5 s| P1["Claude Code session 1<br/>bars + toasts"]
+    F -->|polled every 0.5 s| P1["Claude Code session 1<br/>bars"]
     F --> P2["Claude Code session 2"]
     F --> P3["progress ls --watch<br/>any terminal"]
     A -.->|OSC 9;4| T["terminal tab"]

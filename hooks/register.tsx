@@ -24,7 +24,6 @@ export const bar = (pct: number, width = WIDTH): string => {
 export const register: Register = on => {
   let dir = ''
   let lastJson = ''
-  const seen = new Map<string, string>() // id -> last state, for toasts
 
   on('session.start', async ($, e, next) => {
     const home = (await $.process.run(['printenv', 'HOME'])).stdout.trim()
@@ -64,11 +63,6 @@ export const register: Register = on => {
             state,
           })
         }
-        const prev = seen.get(String(j.id))
-        if ((prev === 'run' || prev === 'stale') && (state === 'done' || state === 'fail')) {
-          $.ui.toast(`${state === 'done' ? '✔' : '✘'} ${j.label ?? j.id}${state === 'fail' && j.msg ? `: ${j.msg}` : ''}`)
-        }
-        seen.set(String(j.id), state)
       }
 
       const json = JSON.stringify(jobs)
