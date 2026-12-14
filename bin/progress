@@ -290,6 +290,17 @@ if __name__ == "__main__":
         assert parse_line("ratio 150%") is None
         assert parse_value("17/250") == (6.8, 17.0, 250.0) and parse_value("42%")[0] == 42
         assert bar(50, 4) == "██··" and bar(100, 4) == "████"
+        # purge deletes only files a day old; recent finished jobs stay on disk, merely hidden
+        import tempfile
+        DIR = tempfile.mkdtemp()
+        now = time.time()
+        for jid, st, age in [("live", "run", 0), ("recent", "done", 20), ("old_run", "run", 2 * PURGE), ("old_done", "done", 2 * PURGE)]:
+            with open(path(jid), "w") as f:
+                json.dump({"id": jid, "state": st, "pct": 5, "updated": now - age}, f)
+        with open(path("bad"), "w") as f:
+            f.write("null")
+        assert [j["id"] for j in jobs()] == ["live"]
+        assert sorted(os.listdir(DIR)) == ["bad.json", "live.json", "recent.json"]
         print("ok")
     else:
         main(sys.argv[1:])

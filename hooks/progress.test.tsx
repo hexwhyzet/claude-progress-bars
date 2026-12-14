@@ -40,3 +40,30 @@ test('a file that is valid JSON but not an object does not stop the bars', async
     await ui.unmount()
   }
 })
+
+test('a job dims after 30 s quiet and drops after 10 min; a finished one lingers 8 s', async ($, on) => {
+  const clock = mock.clock(on, { now: 0 })
+  const files: Record<string, string> = { 'build.json': job('run', 0) }
+  world(on, files, clock.now)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const icon = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const found = (await ui.find({ type: 'Text', text: /^[●○✔✘] $/ }))?.text
+    await ui.unmount()
+    return found
+  }
+
+  await clock.advance(500)
+  expect(await icon()).toBe('● ')
+  await clock.set(31_000)
+  expect(await icon()).toBe('○ ')
+  await clock.set(601_000)
+  expect(await icon()).toBeUndefined()
+
+  files['build.json'] = job('done', 601)
+  await clock.advance(500)
+  expect(await icon()).toBe('✔ ')
+  await clock.advance(8_500)
+  expect(await icon()).toBeUndefined()
+})
