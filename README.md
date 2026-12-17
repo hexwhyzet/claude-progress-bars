@@ -2,7 +2,7 @@
 
 # ▰▰▰▱▱ progress-bars
 
-**Live progress bars for Claude Code — from any process, in every session.**
+**Live progress bars for Claude Code — only in the session that started the job.**
 
 Install it and you're done: Claude shows a live bar above your prompt for every long job it runs.<br>
 Builds, test suites, training runs, downloads — anything that prints a percentage or a count.
@@ -22,13 +22,13 @@ Builds, test suites, training runs, downloads — anything that prints a percent
 
 ## ✨ Why
 
-Long jobs are the worst part of working with an agent: Claude starts a build in the background and you're left guessing. **progress-bars** gives every job a live bar right where you're looking, in every session at once.
+Long jobs are the worst part of working with an agent: Claude starts a build in the background and you're left guessing. **progress-bars** gives every job a live bar right where you're looking.
 
 |  |  |
 |---|---|
 | 🤖 **Nothing to do** | A short note in Claude's system prompt tells it about the tool, so its long commands get a bar without you asking. |
 | 🔌 **Works with everything** | Progress is read straight from the output: `42%`, `17/250`, `3 of 60` — tqdm, curl, rsync, wget, CMake, Ninja, pytest… |
-| 🌍 **Every session at once** | Jobs live in one shared folder, so a script in any terminal shows up in every Claude Code window. |
+| 🔒 **Per-session jobs** | Separate sessions can use the same job ID without interfering. |
 | 🎛 **Stays out of the way** | Collapse it to one line, dismiss one job, or hide it all with `/progress`. |
 
 ## 🚀 Install
@@ -59,6 +59,8 @@ Nothing to set up. Ask Claude to run something long — *"train the model"*, *"r
 
 ### For your own scripts
 
+Scripts launched by Claude inherit `CLAUDE_CODE_SESSION_ID`. Without it, jobs are visible only through the standalone CLI, not in Claude windows.
+
 ```sh
 # Wrap any command — its output is mirrored, percentages drive the bar
 progress run -l "Train" -- python train.py
@@ -80,7 +82,7 @@ progress done deploy
 | `progress set ID 42` | Set a job to 42 %. |
 | `progress set ID 17/250 [-l LABEL] [-m MSG]` | Set a job by count, with an optional label and status message. |
 | `progress done ID` · `progress fail ID [-m WHY]` | Finish a job — the bar turns green or red. |
-| `progress ls [--watch]` | Show jobs in any terminal; `--watch` is a live dashboard. |
+| `progress ls [--watch]` | Show jobs for the current session; `--watch` is a live dashboard. |
 | `progress clear [ID]` | Remove one job, or all of them. |
 
 **Inside Claude Code**
@@ -96,10 +98,9 @@ progress done deploy
 
 ```mermaid
 flowchart LR
-    A["progress run / set<br/>your script · any language"] -->|atomic write| F[("~/.claude/progress/#60;id#62;.json")]
+    A["progress run / set<br/>your script · any language"] -->|atomic write| F[("~/.claude/progress/session-#60;session#62;/#60;id#62;.json")]
     F -->|polled every 0.5 s| P1["Claude Code session 1<br/>bars"]
-    F --> P2["Claude Code session 2"]
-    F --> P3["progress ls --watch<br/>any terminal"]
+    F --> P3["progress ls --watch<br/>same session"]
     A -.->|OSC 9;4| T["terminal tab"]
 ```
 
@@ -126,7 +127,8 @@ Each job is one JSON file. Writers replace it atomically, so readers never see h
 import json, os, time
 
 def report(job_id, done, total, label=None, msg=None):
-    path = os.path.expanduser(f"~/.claude/progress/{job_id}.json")
+    session = os.environ["CLAUDE_CODE_SESSION_ID"]
+    path = os.path.expanduser(f"~/.claude/progress/session-{session}/{job_id}.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     job = {"id": job_id, "label": label or job_id, "pct": 100 * done / total,
            "done": done, "total": total, "msg": msg,
@@ -145,7 +147,7 @@ for i in range(1, 101):
 - When `perl` is present (macOS, most Linux, Git Bash), `progress run` sees each line the moment it is printed; without it the bar trails the output by one update.
 - The CLI also emits OSC 9;4, so Ghostty, iTerm2, WezTerm and Windows Terminal show progress on the tab.
 - A job killed with `kill -9` can't report its end: it dims after 30 s and is dropped after 10 min.
-- Job files older than a day are deleted automatically.
+- `progress ls` removes job files older than a day in the current scope.
 - Progress parsing takes the **last** `NN%` or `N/M` on each line, ignoring values above 100 % and time-like `12:30/14:00`.
 
 <div align="center">

@@ -22,14 +22,13 @@ export const bar = (pct: number, width = WIDTH): string => {
 }
 
 export const register: Register = on => {
-  let dir = ''
-  let lastJson = ''
-
   on('session.start', async ($, e, next) => {
     // the folder Claude Code itself uses: USERPROFILE on Windows (Git Bash's HOME may differ), HOME elsewhere
     const isWindows = (await $.session.machine()).sysname === 'Windows_NT'
     const home = (isWindows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? ''
-    dir = `${home.replace(/\\/g, '/')}/.claude/progress`
+    const dir = `${home.replace(/\\/g, '/')}/.claude/progress/session-${await $.session.id()}`
+    let lastJson = '[]'
+    await update($, jobsAtom, () => [])
 
     await $.command.register({
       name: 'progress',
@@ -37,11 +36,12 @@ export const register: Register = on => {
     })
 
     $.clock.every(500, async () => {
-      if (!(await $.fs.exists(dir))) return
+      const exists = await $.fs.exists(dir)
+      if (!exists && lastJson === '[]') return
       const now = await $.clock.now()
       const jobs: Job[] = []
 
-      for (const f of await $.fs.list(dir)) {
+      for (const f of exists ? await $.fs.list(dir) : []) {
         if (f.kind !== 'file' || !f.name.endsWith('.json')) continue
         if (now - f.mtimeMs > STALE_MS) continue // old jobs pile up; don't read them every tick
         let j: Record<string, unknown>

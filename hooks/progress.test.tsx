@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 const HOME = '/home/u'
-const DIR = `${HOME}/.claude/progress`
+const DIR = `${HOME}/.claude/progress/session-a`
 
 const BAND = {
   plugin: 'progress-bars',
@@ -20,6 +20,7 @@ const world = (
   sysname = 'Darwin',
 ) => {
   mock.env(on, env)
+  on('session.id', () => ({ value: 'a' }))
   on('session.machine', () => ({ value: { sysname, release: '1', machine: 'arm64', packageManagers: [] } }))
   on('command.register', () => ({ value: { command: 'progress' } }))
   // a POSIX host resolves `C:/...` against the cwd, so match on the tail
@@ -79,7 +80,7 @@ test('a job dims after 30 s quiet and drops after 10 min; a finished one lingers
 test('on Windows the folder comes from USERPROFILE, not Git Bash HOME', async ($, on) => {
   const clock = mock.clock(on, { now: 0 })
   const env = { USERPROFILE: 'C:\\Users\\u', HOME: '/c/Users/u' }
-  world(on, { 'build.json': job('run', 0) }, clock.now, env, 'C:/Users/u/.claude/progress', 'Windows_NT')
+  world(on, { 'build.json': job('run', 0) }, clock.now, env, 'C:/Users/u/.claude/progress/session-a', 'Windows_NT')
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(500)
 

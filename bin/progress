@@ -1,8 +1,8 @@
 #!/bin/sh
-# progress — universal progress reporting, shown by every Claude Code session.
+# progress — universal progress reporting, scoped to the calling Claude Code session.
 # POSIX sh + awk only: runs on macOS, Linux and Git Bash (Windows) with nothing installed.
 #
-# State: one JSON file per job in ~/.claude/progress/<id>.json
+# State: one JSON file per job in ~/.claude/progress/session-<session>/<id>.json
 #   {"id","label","pct","done","total","msg","state":"run|done|fail","pid","updated"}
 # Any language can write that file directly; this CLI is the convenient way.
 #
@@ -19,6 +19,11 @@ LC_ALL=C; export LC_ALL  # JSON needs "66.67": awk prints "66,67" under locales 
 # Claude Code keeps ~/.claude in USERPROFILE on Windows; Git Bash's HOME may point elsewhere
 if [ -n "${USERPROFILE-}" ] && command -v cygpath >/dev/null 2>&1; then HOME=$(cygpath -u "$USERPROFILE"); fi
 DIR="${PROGRESS_DIR:-$HOME/.claude/progress}"
+case ${CLAUDE_CODE_SESSION_ID-} in
+  '') ;;
+  *[!A-Za-z0-9_-]*) echo 'Invalid CLAUDE_CODE_SESSION_ID' >&2; exit 1 ;;
+  *) DIR="$DIR/session-$CLAUDE_CODE_SESSION_ID" ;;
+esac
 mkdir -p "$DIR" || exit 1
 
 usage() { sed -n 's/^#   \(progress .*\)/\1/p' "$0" >&2; exit 2; }
@@ -148,7 +153,7 @@ cmd_run() {
 
 # list jobs to stdout, dropping files a day old; $1 = bar width, $2 = 1 for color
 render() {
-  find "$DIR" -name '*.json' -mtime +0 -exec rm -f {} + 2>/dev/null  # every `run` makes a new file
+  find "$DIR" -maxdepth 1 -name '*.json' -mtime +0 -exec rm -f {} + 2>/dev/null  # every `run` makes a new file
   for f in "$DIR"/*.json; do
     [ -f "$f" ] || continue
     printf '%s\n' "$(tr -d '\r\n\t' <"$f")"
@@ -205,12 +210,17 @@ opts() {
 }
 
 selftest() {
-  unset PROGRESS_SELFTEST  # the nested calls below must run the real commands
+  unset PROGRESS_SELFTEST CLAUDE_CODE_SESSION_ID  # the nested calls below must run the real commands
   set -e
   PROGRESS_DIR=$(mktemp -d); export PROGRESS_DIR; DIR=$PROGRESS_DIR; P=$0
   ok() { printf '%s' "$1" | grep -qF -- "$2" || { echo "FAIL: $3 — got: $1" >&2; exit 1; }; }  # literal match
   get() { tr -d '\n' <"$PROGRESS_DIR/$1.json"; }
   one() { printf '%s\n' "$1" | parse; }
+  CLAUDE_CODE_SESSION_ID=a "$P" set build 20
+  CLAUDE_CODE_SESSION_ID=b "$P" set build 70
+  CLAUDE_CODE_SESSION_ID=a "$P" clear
+  [ ! -f "$PROGRESS_DIR/session-a/build.json" ]
+  ok "$(get session-b/build)" '"pct":70' 'session isolation'
   # parser
   ok "$(one ' 45%|████▌     | 45/100 [00:01<00:01]')" '45 - - ' 'tqdm line'
   ok "$(one '[17/250] compiling')" '6.8 17 250 ' 'N/M'
@@ -250,7 +260,7 @@ selftest() {
   touch -t 200001010000 "$PROGRESS_DIR/old.json"
   out=$("$P" ls)
   [ "$out" = "● Live ███████████████···············  50%" ] || { echo "FAIL: ls — got: $out" >&2; exit 1; }
-  [ "$(cd "$PROGRESS_DIR" && ls | tr '\n' ' ')" = "bad.json live.json recent.json " ] || { echo "FAIL: purge" >&2; exit 1; }
+  [ "$(cd "$PROGRESS_DIR" && ls *.json | tr '\n' ' ')" = "bad.json live.json recent.json " ] || { echo "FAIL: purge" >&2; exit 1; }
   rm -rf "$PROGRESS_DIR"
   echo ok
 }
